@@ -1712,12 +1712,16 @@ export function planDeliveredMatch(state, {
   });
 }
 
-async function markReachedOut(requestId, { teammates = false } = {}) {
+async function writeReachedOut(requestId) {
   await paraformOutreachWrite("mark_reached_out", () => trpcPost(
     "submissionRequest.markReachedOutToCandidate",
     { id: requestId },
     1,
   ));
+}
+
+async function markReachedOut(requestId, { teammates = false } = {}) {
+  await writeReachedOut(requestId);
   const history = await readSubmissionRequestHistory(
     teammates ? { teammates: true, ownRead: false } : { teammates: false },
   );
@@ -4282,6 +4286,122 @@ export async function retryTeammateReachedOutMarks({
   return results;
 }
 
+// The same marker for David's own requests (2026-11-27). The send path writes it
+// once, inside the lanes' shared pace cap, and a refused write was never tried
+// again, so people we had emailed stayed unticked on Paraform. This works from
+// the send records, so older misses are picked up too. A row Paraform already
+// shows as reached out is only recorded (no Paraform call). Otherwise the one
+// write is made and a later tick's own read confirms it, with no read-back here.
+const OWN_MARK_MAX_ATTEMPTS = 3;
+// The expired lane shares the pace cap and runs next, and the worker call has
+// its own time limit: few writes, and none late in a tick.
+const OWN_MARK_LATE_MS = 60_000;
+const OWN_MARK_MAX_VERIFIED = 10;
+export async function retryOwnReachedOutMarks({
+  history = [],
+  states = [],
+  writeImpl = writeReachedOut,
+  lockImpl = acquireOutreachLock,
+  unlockImpl = releaseOutreachLock,
+  getStateImpl = getOutreachState,
+  saveStateImpl = saveOutreachState,
+  statusImpl = readMailroomOutreachStatus,
+  sentThisTick = [],
+  startedAt = null,
+  limit = 2,
+  env = process.env,
+} = {}) {
+  if (lower(env.PARAAI_REACHED_OUT_RETRY) === "off") return [];
+  const late = startedAt != null && Date.now() - startedAt > OWN_MARK_LATE_MS;
+  // Sent this tick: this read is older than the send path's own write.
+  const justSent = new Set(sentThisTick);
+  const rows = new Map((history || [])
+    .filter((row) => row.ownRequest !== false && !row.synthetic && REQUEST_STATUSES.has(lower(row.status)))
+    .map((row) => [row.id, row]));
+  const needsMark = (record) => Boolean(
+    record?.sentAt && !record.reachedOutMarkedAt && !record.reachedOutVerifiedAt
+      && !record.reachedOutBounced,
+  );
+  // Writable: tries left and no known bounce.
+  const writable = (state, record) => (
+    !state.bounce && Number(record.reachedOutRetries || 0) < OWN_MARK_MAX_ATTEMPTS
+  );
+  const results = [];
+  let writes = 0;
+  let verified = 0;
+  for (const listed of states || []) {
+    for (const [requestId, listedRecord] of Object.entries(listed?.matches || {})) {
+      const row = rows.get(requestId);
+      if (!row || !needsMark(listedRecord) || justSent.has(requestId)) continue;
+      if (row.reachedOut && verified >= OWN_MARK_MAX_VERIFIED) continue;
+      if (!row.reachedOut && (late || writes >= limit || !writable(listed, listedRecord))) continue;
+      const lockToken = await lockImpl(listed.candidateUserId).catch(() => null);
+      if (!lockToken) continue;
+      try {
+        const state = await getStateImpl(listed.candidateUserId);
+        const record = state?.matches?.[requestId];
+        if (!needsMark(record)) continue;
+        const patched = (patch) => ({
+          ...state,
+          matches: { ...state.matches, [requestId]: { ...record, ...patch } },
+        });
+        const save = (patch, event) => saveStateImpl(appendOutreachJournal({
+          ...patched(patch),
+          ...(clean(state.reachedOutMarkPending?.requestId) === requestId
+            ? { reachedOutMarkPending: null } : {}),
+        }, event, { requestId }), state.revision);
+        if (row.reachedOut) {
+          await save({ reachedOutVerifiedAt: new Date().toISOString() }, "paraform_reached_out_already_visible");
+          verified += 1;
+          results.push({ requestId, action: "verified" });
+          continue;
+        }
+        if (!writable(state, record)) continue;
+        // A bounced email never reached them, and the person-wide bounce is
+        // cleared once they have a new address: ask about this very send.
+        const dedupeKey = clean(state.outbox?.[`match:${requestId}`]?.mailroomDedupeKey);
+        if (dedupeKey) {
+          const status = await statusImpl(dedupeKey).catch(() => null);
+          if (!status) continue;
+          if (mailroomBounceFromStatus(status)) {
+            await save({ reachedOutBounced: true }, "paraform_reached_out_skipped_bounce");
+            results.push({ requestId, action: "bounced" });
+            continue;
+          }
+        }
+        const tries = Number(record.reachedOutRetries || 0) + 1;
+        writes += 1;
+        // The try is saved before the write, so a refused or killed call can
+        // never repeat without end.
+        const claimed = await save({ reachedOutRetries: tries }, "paraform_reached_out_retried");
+        try {
+          await writeImpl(requestId);
+        } catch (error) {
+          const code = clean(error?.code || "MARK_RETRY_FAILED");
+          // Our own pace cap refuses before anything is sent: no try spent.
+          if (code === REQUEST_LANE_RATE_LIMITED_CODE) {
+            await saveStateImpl({
+              ...claimed,
+              matches: { ...claimed.matches, [requestId]: { ...record, reachedOutRetries: tries - 1 } },
+            }, claimed.revision);
+            results.push({ requestId, action: "deferred", code });
+            return results;
+          }
+          results.push({ requestId, action: "mark_failed", code });
+          if (stopsTheTick(error)) return results;
+          continue;
+        }
+        results.push({ requestId, action: "written" });
+      } catch (error) {
+        results.push({ requestId, action: "error", code: clean(error?.code || "MARK_RETRY_FAILED") });
+      } finally {
+        await unlockImpl(listed.candidateUserId, lockToken).catch(() => {});
+      }
+    }
+  }
+  return results;
+}
+
 export async function reconcileQueuedMailroomMatches({
   history = [],
   states = [],
@@ -4420,6 +4540,7 @@ export async function runOutreachTick({
   protectedLookupsReadImpl = getProtectedLookupsSafe,
   protectedPicksReadImpl = getProtectedPicks,
   protectedPicksPruneImpl = pruneProtectedPicks,
+  ownMarksImpl = retryOwnReachedOutMarks,
 } = {}) {
   const tickStartedAt = Date.now();
   if (!outreachExecutionEnabled(config)) {
@@ -4707,11 +4828,19 @@ export async function runOutreachTick({
       enabled: true,
       error: clean(error?.code || error?.message).slice(0, 120) || "reply_pass_failed",
     }));
+    // Last, so a missed tick-box never takes pace from a send or a pass.
+    const ownMarks = await ownMarksImpl({
+      history: readHistory,
+      states: await listOutreachStates().catch(() => []),
+      sentThisTick: results.map((result) => result.requestId).filter(Boolean),
+      startedAt: tickStartedAt,
+    }).catch(() => []);
     return {
       enabled: true,
       processed: results.filter((result) => result.action === "sent").length,
       results,
       replyPass,
+      ownMarks,
       expiredUnsent: sweep.expiredUnsent,
       closedStaleExceptions: sweep.closed,
       expiryEscalations: expiry.escalated,
