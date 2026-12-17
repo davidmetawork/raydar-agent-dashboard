@@ -279,3 +279,38 @@ test("every tick logs exactly one line of outcome, counts and codes, and nothing
   assert.deepEqual(codeCounts([{ action: "error", code: "someone@example.com" }, { action: "error", code: "23" }]), { OTHER: 1, 23: 1 });
   assert.equal(JSON.parse(tickLogLine({ results: [], queue: { eligible: 0 } })).reason, "nothing_eligible");
 });
+
+test("one person's newer request never overtakes the older one still being tried", async (t) => {
+  // Review finding, 2026-12-17: the older one met a cooldown, the newer one went
+  // out first and was worded as a reminder.
+  const person = { candidateUserId: "person-same" };
+  let calls = 0;
+  const seen = await simulate(t, {
+    minutes: 10,
+    history: [request("older", START - 120_000, person), request("newer", START - 60_000, person)],
+    outcome: () => (++calls <= 2 ? fail("PARAFORM_REQUEST_LANES_COOLING_DOWN") : "sent"),
+  });
+  assert.deepEqual(seen.sent, ["older", "newer"]);
+  // Already emailed, so it must not hold the newer one back for good.
+  const rows = [request("older", 1, person), request("newer", 2, person), request("x", 3), request("y", 4)];
+  const ids = (options) => outreachBatch(rows, { tried: new Map([["older", 5]]), ...options }).map((row) => row.id);
+  assert.deepEqual(ids({}), ["x", "y", "older"]);
+  assert.deepEqual(ids({ settled: new Set(["older"]) }), ["newer", "x", "older"]);
+});
+
+test("a teammate count lapses when the reads stop", () => {
+  const first = nextWatch(null, { waiting: [request("mate", 1, { ownRequest: false })], teammatesRead: true, now: START });
+  let watch = first;
+  for (let at = START + TICK_MS; at <= START + 35 * 60_000; at += TICK_MS) watch = nextWatch(watch, { now: at });
+  assert.equal(watch.waiting, 0);
+  assert.equal(watch.waitingSince, null);
+});
+
+test("new requests that each fail for their own reason are not a stall", async (t) => {
+  const seen = await simulate(t, {
+    minutes: 120,
+    history: Array.from({ length: 60 }, (_, i) => request(`new-${i}`, START + i * TICK_MS)),
+    outcome: () => fail("OUTREACH_NO_EMAIL"),
+  });
+  assert.deepEqual(seen.alerts, []);
+});

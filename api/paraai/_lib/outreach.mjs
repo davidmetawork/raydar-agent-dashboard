@@ -113,6 +113,7 @@ import {
   laneFaultsDropped,
   lastTriedAt,
   nextWatch,
+  settledIds,
   tickBlocked,
   tickLogLine,
 } from "./outreach-tick-watch.mjs";
@@ -800,16 +801,16 @@ async function pauseTeammateWrites(error, request, { kvImpl = requestLaneKv } = 
 // requestId -> status for every request Paraform shows with a known status
 // that is no longer open (expired, dismissed, submitted, ...). A row with no
 // status is left out, so only positive evidence closes a request.
-// David's own requests take the batch first; a teammate's wait their turn,
+// Among new requests David's own go first; a teammate's wait their turn,
 // and sit out entirely while Paraform is refusing them (teammateWritesPaused).
 // Requests already tried and not sent (`tried`) share one place while new ones
 // wait, so they can never fill the batch (2026-12-16, outreach-tick-watch.mjs).
-export function outreachBatch(eligible, { teammatesPaused = false, batchSize = 3, tried = new Map() } = {}) {
+export function outreachBatch(eligible, { teammatesPaused = false, batchSize = 3, tried = new Map(), settled = new Set() } = {}) {
   const own = (eligible || []).filter((request) => request.ownRequest !== false);
   const teammates = teammatesPaused
     ? []
     : (eligible || []).filter((request) => request.ownRequest === false);
-  return fairBatch([...own, ...teammates], { tried, batchSize });
+  return fairBatch([...own, ...teammates], { tried, settled, batchSize });
 }
 
 export function teammateNudgeUnseen(state, visibleRequestIds) {
@@ -4721,7 +4722,7 @@ async function runOutreachTickOnce({
     const teammateEligibleCount = eligibleRequests.filter((request) => request.ownRequest === false).length;
     for (const request of outreachBatch(
       eligibleRequests,
-      { teammatesPaused, batchSize: config.batchSize, tried },
+      { teammatesPaused, batchSize: config.batchSize, tried, settled: settledIds(watch) },
     )) {
       candidatesWithNewMatch.add(request.candidateUserId);
       try {
