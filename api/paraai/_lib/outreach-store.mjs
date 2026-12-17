@@ -528,6 +528,19 @@ export async function releaseOutreachExceptionAlert(
   return Number(await kvImpl(["DEL", exceptionAlertKey(requestId)])) > 0;
 }
 
+// What the tick remembers between runs (outreach-tick-watch.mjs): requests tried
+// with no exception recorded, and since when requests have been waiting. Written
+// only under the poll lock. A TTL, so a lane switched off leaves nothing stale.
+const TICK_WATCH_KEY = "paraai:outreach:tick-watch";
+
+export async function getOutreachWatch({ kvImpl = kv } = {}) {
+  return parse(await kvImpl(["GET", TICK_WATCH_KEY]), null);
+}
+
+export async function saveOutreachWatch(watch, { kvImpl = kv } = {}) {
+  await kvImpl(["SET", TICK_WATCH_KEY, JSON.stringify(watch), "EX", 24 * 60 * 60]);
+}
+
 export async function acquireOutreachLock(candidateUserId, {
   ttlSeconds = LOCK_TTL_SECONDS,
   kvImpl = kv,
