@@ -902,7 +902,7 @@ test("a Mailroom nudge replies on the conversation, but only inside the window a
   // 09:00 Pacific the next morning with no reply: one threaded nudge.
   const morning = Date.parse("2026-10-01T16:00:00Z");
   gmail.searchResults = [];
-  const sent = await processDueFollowup("cu-f", { config, now: morning, mailroomDeliveryImpl: instantDelivery });
+  const sent = await processDueFollowup("cu-f", { contactImpl: async () => "clear", config, now: morning, mailroomDeliveryImpl: instantDelivery });
   assert.equal(sent.action, "sent");
   const nudge = mailroom.enqueued[1];
   assert.equal(nudge.dedupeKey, "paraai-outreach:auto:followup:req-f:1");
@@ -968,6 +968,7 @@ test("a conversation started for a LATER request keeps the subject that went out
   assert.equal(state.threadSubject, "1st Round - Interview Request @ Acme 🎉");
   // Its nudge replies on it instead of failing every tick.
   const nudged = await processDueFollowup("cu-l", {
+    contactImpl: async () => "clear",
     config,
     now: Date.parse("2026-10-01T16:00:00Z"),
     mailroomDeliveryImpl: instantDelivery,
@@ -1338,6 +1339,7 @@ test("an out-of-scope refusal of a nudge stops its ladder and pages the lane onc
     return { ready: true, reason: null, senderId: "david-sg", laneRevision: 63 };
   };
   const result = await withSlack(() => processDueFollowup("cu-fs", {
+    contactImpl: async () => "clear",
     config,
     // 10:00 Pacific, inside the dispatch window.
     now: Date.parse("2026-09-30T17:00:00Z"),
@@ -1720,4 +1722,74 @@ test("a looked-up row that is not a protected send never reaches the digest writ
   const procs = calls.slice(before).filter((call) => call.kind === "paraform").map((call) => call.proc);
   assert.equal(procs.filter((proc) => /^matchDigest\./.test(proc)).length, 0);
   assert.notEqual(result.action, "sent");
+});
+
+for (const reason of ["text", "call", "booking", "unknown", "timeout"]) {
+  test("fresh nudges check contact before claiming: " + reason, async () => {
+    const request = seedRequest("req-contact", "cu-contact");
+    await processMatchRequest(request, history(), sendOptions());
+    const state = await getOutreachState("cu-contact");
+    const now = Date.parse("2026-10-01T16:00:00Z");
+    let input;
+    const result = await processDueFollowup("cu-contact", {
+      config, now, mailroomDeliveryImpl: instantDelivery,
+      contactImpl: async data => {
+        input = data;
+        if (reason === "timeout") throw new Error("timeout");
+        return reason;
+      },
+    });
+    assert.deepEqual(input, { candidate: "cu-contact", match: request.id, email: state.candidateEmail,
+      since: state.matches[request.id].sentAt });
+    assert.equal(mailroom.enqueued.length, 1);
+    const saved = await getOutreachState("cu-contact");
+    assert.deepEqual(saved.outbox, state.outbox);
+    assert.equal(saved.stoppedReason, state.stoppedReason);
+    if (reason === "unknown" || reason === "timeout") {
+      assert.equal(result.action, "deferred_contact_unknown");
+      assert.equal(saved.followup.dueAt, state.followup.dueAt);
+      assert.ok(Date.parse(saved.followup.contactRetryAt) > now);
+    } else {
+      assert.equal(result.action, "stopped_on_contact");
+      assert.equal(saved.followup, null);
+    }
+  });
+}
+
+test("Gmail checks contact too, anchored at the role email even on reminder two", async () => {
+  const request = seedRequest("req-gc", "cu-gc");
+  await processMatchRequest(request, history(), sendOptions());
+  const state = await getOutreachState("cu-gc");
+  const msg = gmailMessage({ id: "g1", from: config.mailbox, internalDate: Date.parse(state.lastOutboundAt), labels: ["SENT"] });
+  msg.payload.headers.push(header("Message-ID", "<gc@example.com>"));
+  gmail.threads.set("gc", { id: "gc", messages: [msg] });
+  await saveOutreachState({ ...state, threadId: "gc", followup: { ...state.followup, number: 2 },
+    lastOutboundAt: "2026-09-30T18:00:00Z" }, state.revision);
+  let since;
+  const result = await processDueFollowup("cu-gc", { config, now: Date.parse("2026-10-01T16:00:00Z"),
+    contactImpl: async input => { since = input.since; return "call"; } });
+  assert.equal(since, state.matches[request.id].sentAt);
+  assert.equal(result.action, "stopped_on_contact");
+  assert.equal((await getOutreachState("cu-gc")).followup, null);
+});
+
+test("reconciling a queued reminder cannot recreate a missing Mailroom row", async () => {
+  await assert.rejects(instantDelivery({ actionKey: "followup:missing:1", reconcileOnly: true,
+    message: { to: "c@example.com", subject: "s", bodyText: "t" } }), {code:"OUTREACH_MAILROOM_RETRY"});
+  assert.equal(mailroom.enqueued.length, 0);
+});
+
+test("CRM decision is authenticated and fails closed on an outage or missing key", async () => {
+  const { readContact } = await import("../api/paraai/_lib/contact-check.mjs");
+  const input = { candidate:"cand", match:"req", email:"test@example.invalid", since:"2026-09-29T12:00:00Z" };
+  const key = "x".repeat(40);
+  assert.equal(await readContact(input,{key:""}),"unknown");
+  assert.equal(await readContact(input,{key,fetchImpl:async()=>Response.json({reason:"clear"},{status:503})}),"unknown");
+  assert.equal(await readContact(input,{key,fetchImpl:async(url,init)=>{
+    assert.equal(url,"https://app.raydar.xyz/api/internal/paraai-contact");
+    assert.equal(init.headers.authorization,"Bearer "+key);
+    assert.deepEqual(JSON.parse(init.body),input);
+    assert.equal(init.redirect,"error");
+    return Response.json({reason:"text"});
+  }}),"text");
 });

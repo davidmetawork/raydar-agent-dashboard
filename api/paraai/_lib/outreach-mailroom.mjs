@@ -276,6 +276,7 @@ function outreachSentResult(status, { dedupeKey, rowId = null } = {}) {
 // throws OUTREACH_MAILROOM_PARKED only when the Mailroom parked the row for
 // review, which is the one outcome a human has to reconcile.
 export async function deliverViaMailroomOutreach({
+  reconcileOnly = false,
   message,
   actionKey,
   candidateName = null,
@@ -300,6 +301,10 @@ export async function deliverViaMailroomOutreach({
   assertRunnableStatus(status);
 
   let rowId = null;
+  if (!status?.found && reconcileOnly) {
+    // A missing receipt is not permission to recreate an already claimed email.
+    throw new OutreachMailroomError("OUTREACH_MAILROOM_RETRY");
+  }
   if (!status?.found) {
     try {
       const enqueued = await callMailroom("/api/enqueue", {
