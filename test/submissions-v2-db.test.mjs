@@ -3172,8 +3172,8 @@ test("administrator case deletion is hidden, encrypted-manifest-backed, fenced, 
   });
   const snapshot = await repository.caseDeletionManifest({ pairId: pair.id, expectedVersion: 1 });
   const deletionId = randomUUID();
-  const requestedAt = "2026-09-01T20:00:00.000Z";
-  const recoveryDeadline = "2026-10-01T20:00:00.000Z";
+  const requestedAt = new Date().toISOString();
+  const recoveryDeadline = new Date(Date.parse(requestedAt) + 30 * 86_400_000).toISOString();
   const manifest = {
     manifest_version: 1, deletion_id: deletionId, pair_id: pair.id,
     requested_at: requestedAt, recovery_deadline: recoveryDeadline,

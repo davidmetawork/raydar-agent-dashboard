@@ -8,6 +8,7 @@ import {
 // the 2026-09-26 incident this exists to stop): one attempt, a shared
 // persisted cooldown on the first 429/401, and a combined <=10/min pace.
 // Every other Para AI lane keeps using core.mjs's trpcGet/trpcPost directly.
+import { readContact } from "./contact-check.mjs";
 import {
   acquireRequestLaneCadenceSlot,
   boundRequestLaneTrpc,
@@ -3348,6 +3349,29 @@ export function planDeliveredFollowup(state, { sent, sentAt, messageId, mailroom
   });
 }
 
+
+// Only fresh handoffs. Already accepted messages still need reconciliation.
+// Never set the candidate-wide reply flag for contact about this role.
+async function contactStop(state, followup, check, now) {
+  const match = followup.ownerMatchId;
+  const since = state.matches?.[match]?.sentAt ?? state.outbox?.[`match:${match}`]?.deliveredAt;
+  let reason;
+  try {
+    reason = await check({ candidate: state.candidateUserId, email: state.candidateEmail, match, since });
+  } catch {
+    reason = "unknown";
+  }
+  if (reason === "clear") return null;
+  const confirmed = ["booking", "call", "text"].includes(reason);
+  // Move a failed lookup behind other due candidates without changing the
+  // original due date used by the stale-message checks.
+  const next = confirmed ? null : { ...followup, contactRetryAt: new Date(now + 15 * 60000).toISOString() };
+  const action = confirmed ? "stopped_on_contact" : "deferred_contact_unknown";
+  const saved = await saveOutreachState(appendOutreachJournal({ ...state, followup: next },
+    action, { ownerMatchId: match, reason: confirmed ? reason : "unknown" }), state.revision);
+  return { action, state: saved };
+}
+
 // One nudge on a Mailroom conversation. Runs inside processDueFollowup's
 // candidate lock. The reply and bounce checks run only inside the Mailroom's
 // dispatch window, immediately before the enqueue, so a nudge is never queued
@@ -3355,6 +3379,7 @@ export function planDeliveredFollowup(state, { sent, sentAt, messageId, mailroom
 async function processDueMailroomFollowup(state, followup, {
   config,
   now,
+  contactImpl,
   readyImpl,
   deliveryImpl,
   threadImpl,
@@ -3464,6 +3489,10 @@ async function processDueMailroomFollowup(state, followup, {
     await stopLadder("followup_canceled_no_mailroom_conversation");
     return { action: "canceled_no_conversation", state };
   }
+  if (!inFlight) {
+    const stop = await contactStop(state, followup, contactImpl, now);
+    if (stop) return stop;
+  }
   const copy = followupCopy({
     firstName: firstName(state.candidateName),
     roleName: followup.roleName,
@@ -3505,7 +3534,7 @@ async function processDueMailroomFollowup(state, followup, {
   }), state.revision);
   let sent;
   try {
-    sent = await deliveryImpl({ message, actionKey, candidateName: state.candidateName });
+    sent = await deliveryImpl({ message, actionKey, candidateName: state.candidateName, reconcileOnly: inFlight });
   } catch (error) {
     const failure = await mailroomDeliveryFailure(state, message, error);
     if (failure.provablyUnsent) {
@@ -3561,6 +3590,7 @@ export async function processDueFollowup(
   {
     config = outreachConfig(),
     now = Date.now(),
+    contactImpl = readContact,
     closedRequests = null,
     visibleRequestIds = null,
     mailroomReadyImpl = mailroomOutreachLaneReady,
@@ -3634,7 +3664,7 @@ export async function processDueFollowup(
       return await processDueMailroomFollowup(state, followup, {
         config,
         now,
-        readyImpl: mailroomReadyImpl,
+        contactImpl, readyImpl: mailroomReadyImpl,
         deliveryImpl: mailroomDeliveryImpl,
         threadImpl: mailroomThreadImpl,
         bounceImpl: mailroomBounceImpl,
@@ -3650,7 +3680,7 @@ export async function processDueFollowup(
         return await processDueMailroomFollowup(state, followup, {
           config,
           now,
-          readyImpl: mailroomReadyImpl,
+          contactImpl, readyImpl: mailroomReadyImpl,
           deliveryImpl: mailroomDeliveryImpl,
           threadImpl: mailroomThreadImpl,
           bounceImpl: mailroomBounceImpl,
@@ -3698,6 +3728,10 @@ export async function processDueFollowup(
     });
     const actionKey = `followup:${followup.ownerMatchId}:${followup.number}`;
     const previousOutbox = state.outbox?.[actionKey] || {};
+    if (!["claimed", "uncertain"].includes(previousOutbox.status)) {
+      const stop = await contactStop(state, followup, contactImpl, now);
+      if (stop) return stop;
+    }
     const message = {
       actionKey,
       from: `David Phillips <${config.mailbox}>`,
@@ -4904,6 +4938,7 @@ async function runOutreachTickOnce({
         .filter((state) => (
           state?.followup &&
           finiteDate(state.followup.dueAt) <= now &&
+          !(finiteDate(state.followup.contactRetryAt) > now) &&
           !candidatesWithNewMatch.has(state.candidateUserId) &&
           !waitsForWindow(state) &&
           !teammateNudgeUnseen(state, visibleRequestIds)
