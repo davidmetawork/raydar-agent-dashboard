@@ -107,6 +107,16 @@ import {
 import { requestLaneKv } from "./request-lane-store.mjs";
 import { recordPendingSnapshot } from "./pending-snapshot.mjs";
 import {
+  alertStall,
+  codeCounts,
+  fairBatch,
+  laneFaultsDropped,
+  lastTriedAt,
+  nextWatch,
+  tickBlocked,
+  tickLogLine,
+} from "./outreach-tick-watch.mjs";
+import {
   getProtectedLookupsSafe,
   protectedPickStillSends,
   runProtectedLookups,
@@ -142,6 +152,8 @@ import {
   resolveOutreachException,
   saveOutreachState,
   storeConfigured,
+  getOutreachWatch,
+  saveOutreachWatch,
 } from "./outreach-store.mjs";
 
 const { trpcGet, trpcPost } = boundRequestLaneTrpc("outreach");
@@ -790,12 +802,14 @@ async function pauseTeammateWrites(error, request, { kvImpl = requestLaneKv } = 
 // status is left out, so only positive evidence closes a request.
 // David's own requests take the batch first; a teammate's wait their turn,
 // and sit out entirely while Paraform is refusing them (teammateWritesPaused).
-export function outreachBatch(eligible, { teammatesPaused = false, batchSize = 3 } = {}) {
+// Requests already tried and not sent (`tried`) share one place while new ones
+// wait, so they can never fill the batch (2026-12-16, outreach-tick-watch.mjs).
+export function outreachBatch(eligible, { teammatesPaused = false, batchSize = 3, tried = new Map() } = {}) {
   const own = (eligible || []).filter((request) => request.ownRequest !== false);
   const teammates = teammatesPaused
     ? []
     : (eligible || []).filter((request) => request.ownRequest === false);
-  return [...own, ...teammates].slice(0, batchSize);
+  return fairBatch([...own, ...teammates], { tried, batchSize });
 }
 
 export function teammateNudgeUnseen(state, visibleRequestIds) {
@@ -4524,7 +4538,30 @@ export async function reconcileQueuedMailroomMatches({
   return results;
 }
 
-export async function runOutreachTick({
+// Every tick logs one line (outcome, counts and error codes only), and a tick
+// that could not work still checks whether requests have waited too long.
+export async function runOutreachTick({ logImpl = console.log, ...options } = {}) {
+  const startedAt = Date.now();
+  try {
+    const result = await runOutreachTickOnce(options);
+    if (tickBlocked(result.reason)) {
+      await alertStall(await getOutreachWatch().catch(() => null), {
+        now: options.now ?? startedAt,
+        reason: result.reason,
+        claimImpl: claimOutreachExceptionAlert,
+        releaseImpl: releaseOutreachExceptionAlert,
+        notifyImpl: options.stallNotifyImpl || notifySlack,
+      }).catch(() => false);
+    }
+    logImpl(tickLogLine(result, { durationMs: Date.now() - startedAt }));
+    return result;
+  } catch (error) {
+    logImpl(tickLogLine(null, { error, durationMs: Date.now() - startedAt }));
+    throw error;
+  }
+}
+
+async function runOutreachTickOnce({
   config = outreachConfig(),
   now = Date.now(),
   pauseState = () => paraformBackgroundPauseState("paraaiRequestLanes"),
@@ -4541,6 +4578,8 @@ export async function runOutreachTick({
   protectedPicksReadImpl = getProtectedPicks,
   protectedPicksPruneImpl = pruneProtectedPicks,
   ownMarksImpl = retryOwnReachedOutMarks,
+  processImpl = processMatchRequest,
+  stallNotifyImpl = notifySlack,
 } = {}) {
   const tickStartedAt = Date.now();
   if (!outreachExecutionEnabled(config)) {
@@ -4671,17 +4710,22 @@ export async function runOutreachTick({
     // A row of Paraform's own read that a note names, whose note staff
     // skipped (or picked someone else for), is not worked this tick
     // (2026-11-06 second review); the send path re-reads the pick anyway.
+    const pickAllows = (request) => request.synthetic || !request.protectedSub
+      || (!picksUnreadable && protectedPickStillSends(request, picks[request.id] ?? null));
     const eligibleRequests = eligibleNewRequests(history, config, states, exceptions, { now })
-      .filter((request) => request.synthetic || !request.protectedSub
-        || (!picksUnreadable && protectedPickStillSends(request, picks[request.id] ?? null)));
+      .filter(pickAllows);
+    // An unreadable watch record only costs this tick its memory of unrecorded
+    // outcomes; it is not written back, so nothing stored is lost.
+    const watch = await getOutreachWatch().catch(() => undefined);
+    const tried = lastTriedAt(exceptions, watch);
     const teammateEligibleCount = eligibleRequests.filter((request) => request.ownRequest === false).length;
     for (const request of outreachBatch(
       eligibleRequests,
-      { teammatesPaused, batchSize: config.batchSize },
+      { teammatesPaused, batchSize: config.batchSize, tried },
     )) {
       candidatesWithNewMatch.add(request.candidateUserId);
       try {
-        const result = await processMatchRequest(request, history, { mode: "send", config });
+        const result = await processImpl(request, history, { mode: "send", config });
         results.push({
           action: result.action,
           requestId: request.id,
@@ -4703,6 +4747,35 @@ export async function runOutreachTick({
         });
       }
     }
+
+    // What is still waiting after this tick's sends, and whether that has gone
+    // on too long. Its own failure never touches the tick.
+    const queue = {
+      eligible: eligibleRequests.length,
+      retrying: eligibleRequests.filter((request) => tried.has(request.id)).length,
+    };
+    try {
+      const next = nextWatch(watch, {
+        waiting: eligibleNewRequests(history, config, states, laneFaultsDropped(exceptions), { now })
+          .filter((request) => pickAllows(request) && !(teammatesPaused && request.ownRequest === false)),
+        exceptions,
+        results,
+        teammatesRead: scope?.teammatesRead === true,
+        now,
+      });
+      queue.waiting = next.waiting;
+      queue.waitingMinutes = next.waitingSince
+        ? Math.max(0, Math.round((now - Date.parse(next.waitingSince)) / 60_000))
+        : 0;
+      if (watch !== undefined) await saveOutreachWatch(next);
+      queue.stallAlerted = await alertStall(next, {
+        now,
+        codes: codeCounts(results),
+        claimImpl: claimOutreachExceptionAlert,
+        releaseImpl: releaseOutreachExceptionAlert,
+        notifyImpl: stallNotifyImpl,
+      });
+    } catch { /* the next tick looks again */ }
 
     // A teammate's new send never takes a slot David's due nudges need.
     const remaining = Math.max(
@@ -4838,6 +4911,7 @@ export async function runOutreachTick({
     return {
       enabled: true,
       processed: results.filter((result) => result.action === "sent").length,
+      queue,
       results,
       replyPass,
       ownMarks,
