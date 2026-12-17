@@ -4720,10 +4720,13 @@ async function runOutreachTickOnce({
     const watch = await getOutreachWatch().catch(() => undefined);
     const tried = lastTriedAt(exceptions, watch);
     const teammateEligibleCount = eligibleRequests.filter((request) => request.ownRequest === false).length;
+    const failedPeople = new Set();
     for (const request of outreachBatch(
       eligibleRequests,
       { teammatesPaused, batchSize: config.batchSize, tried, settled: settledIds(watch) },
     )) {
+      // Their older request just failed: a newer one must not go out ahead of it.
+      if (failedPeople.has(request.candidateUserId)) continue;
       candidatesWithNewMatch.add(request.candidateUserId);
       try {
         const result = await processImpl(request, history, { mode: "send", config });
@@ -4740,6 +4743,7 @@ async function runOutreachTickOnce({
           await pauseTeammateWrites(error, request).catch(() => {});
         }
         await handleOutreachFailure(error, request, { config, now }).catch(() => {});
+        if (request.candidateUserId) failedPeople.add(request.candidateUserId);
         results.push({
           action: "error",
           requestId: request.id,

@@ -14,7 +14,8 @@ import { REQUEST_LANE_COOLDOWN_CODE, REQUEST_LANE_RATE_LIMITED_CODE } from "./re
 export const OUTREACH_STALL_MS = 45 * 60 * 1000;
 const STALL_ALERT_TTL_SECONDS = 7 * 24 * 60 * 60;
 // How long a teammate count stands without a newer read (normally ten minutes).
-const TEAMMATE_COUNT_KEEP_MS = 30 * 60 * 1000;
+// Well past OUTREACH_STALL_MS: failing reads can be the stall itself.
+const TEAMMATE_COUNT_KEEP_MS = 2 * 60 * 60 * 1000;
 const UNRECORDED_KEEP_MS = 6 * 60 * 60 * 1000;
 const UNRECORDED_MAX = 200;
 
