@@ -14,6 +14,7 @@ import { lookupReason, PROTECTED_LOOKUP_VERSION, protectedPickBlocked } from "./
 import {
   acquireOutreachLock,
   getOutreachState,
+  getOutreachStatesByIds,
   getProtectedLookups,
   getProtectedPicks,
   listOutreachStates,
@@ -37,6 +38,7 @@ const defaultStore = {
   getPicks: () => getProtectedPicks(),
   savePick: (record, options) => saveProtectedPick(record, options),
   listStates: () => listOutreachStates(),
+  getStatesByIds: (ids) => getOutreachStatesByIds(ids),
   getState: (candidateUserId) => getOutreachState(candidateUserId),
   // The send path's own per-candidate lock (processMatchRequest).
   lock: (candidateUserId) => acquireOutreachLock(candidateUserId),
@@ -186,11 +188,57 @@ export function heldProtectedSubs({ subs = [], lookups = {}, picks = {}, states 
   };
 }
 
+function resolveProtectedStore(store = {}) {
+  return {
+    ...defaultStore,
+    ...(store.listStates && !("getStatesByIds" in store) ? { getStatesByIds: null } : {}),
+    ...store,
+  };
+}
+
+async function hydrateProtectedStates(subs, lookups, picks, states, s) {
+  if (typeof s.getStatesByIds !== "function") return states || [];
+  const have = new Set((states || []).map((row) => clean(row?.candidateUserId)).filter(Boolean));
+  const missing = new Set();
+  const add = (id) => {
+    const cleaned = clean(id);
+    if (cleaned && !have.has(cleaned)) missing.add(cleaned);
+  };
+  for (const sub of subs || []) {
+    const pick = picks?.[sub?.requestId];
+    add(pick?.candidateUserId);
+    add(pick?.replaced?.candidateUserId);
+    const lookup = lookups?.[sub?.requestId];
+    add(lookup?.candidateUserId);
+    for (const option of Array.isArray(lookup?.options) ? lookup.options : []) {
+      add(option?.candidateUserId);
+    }
+  }
+  if (!missing.size) return states || [];
+  const extra = await s.getStatesByIds([...missing]);
+  if (!extra?.length) return states || [];
+  const merged = [...(states || [])];
+  for (const row of extra) {
+    const id = clean(row?.candidateUserId);
+    if (!id || have.has(id)) continue;
+    have.add(id);
+    merged.push(row);
+  }
+  return merged;
+}
+
 export async function listHeldProtectedSubs({ config, now = Date.now(), store = {} } = {}) {
-  const s = { ...defaultStore, ...store };
+  const s = resolveProtectedStore(store);
   const laneOn = sendCutoff(config) != null;
   if (!laneOn) return { laneOn, handledAutomatically: 0, needYou: 0, items: [] };
-  const [subs, lookups, picks, states] = await Promise.all([s.listSubs(), s.getLookups(), s.getPicks(), s.listStates()]);
+  const [subs, lookups, picks, listedStates] = await Promise.all([s.listSubs(), s.getLookups(), s.getPicks(), s.listStates()]);
+  const relevantSubs = (subs || []).filter((sub) => {
+    const pick = picks?.[sub?.requestId];
+    const pickedMs = Date.parse(clean(pick?.pickedAt));
+    const recentPick = pick && Number.isFinite(pickedMs) && pickedMs >= now - PICK_SHOWN_MS;
+    return recentPick || noteInLane(sub, config, now);
+  });
+  const states = await hydrateProtectedStates(relevantSubs, lookups, picks, listedStates, s);
   return { laneOn, generatedAt: new Date(now).toISOString(), ...heldProtectedSubs({ subs, lookups, picks, states, config, now }) };
 }
 
@@ -203,18 +251,19 @@ async function loadNote({ actor, requestId, confirmation, expected, config, now,
   if (!requestId) return { refusal: refuse(400, "requestId_required") };
   if (confirmation !== expected) return { refusal: refuse(400, "confirmation_required") };
   if (sendCutoff(config) == null) return { refusal: refuse(503, "protected_subs_off") };
-  const [subs, lookups, picks, states] = await Promise.all([s.listSubs(), s.getLookups(), s.getPicks(), s.listStates()]);
+  const [subs, lookups, picks, listedStates] = await Promise.all([s.listSubs(), s.getLookups(), s.getPicks(), s.listStates()]);
   const sub = (subs || []).find((row) => row?.requestId === requestId);
   if (!sub) return { refusal: refuse(404, "protected_sub_not_found") };
   if (config.protectedSkip?.has?.(requestId)) return { refusal: refuse(409, "protected_sub_on_skip_list") };
   if (!noteInLane(sub, config, now)) return { refusal: refuse(409, "protected_sub_outside_window") };
+  const states = await hydrateProtectedStates([sub], lookups, picks, listedStates, s);
   if (protectedDeliveries(states).has(requestId)) return { refusal: refuse(409, "protected_sub_already_emailed") };
   return { sub, lookup: lookups[requestId] || null, pick: picks[requestId] || null, states };
 }
 
 // "Send to this person": body { requestId, candidateUserId, confirmation: "SEND <requestId>" }.
 export async function pickProtectedSub({ actor, body = {}, config, now = Date.now(), store = {} } = {}) {
-  const s = { ...defaultStore, ...store };
+  const s = resolveProtectedStore(store);
   const requestId = clean(body.requestId);
   const candidateUserId = clean(body.candidateUserId);
   const note = await loadNote({ actor, requestId, confirmation: body.confirmation, expected: `SEND ${requestId}`, config, now, s });
@@ -270,7 +319,7 @@ export async function pickProtectedSub({ actor, body = {}, config, now = Date.no
 // Stopping is always allowed until the email goes, so it also replaces a
 // "send" pick the tick has not acted on yet.
 export async function skipProtectedSub({ actor, body = {}, config, now = Date.now(), store = {} } = {}) {
-  const s = { ...defaultStore, ...store };
+  const s = resolveProtectedStore(store);
   const requestId = clean(body.requestId);
   const note = await loadNote({ actor, requestId, confirmation: body.confirmation, expected: `SKIP ${requestId}`, config, now, s });
   if (note.refusal) return note.refusal;
