@@ -35,6 +35,7 @@ import {
 } from "./outreach-copy.mjs";
 import {
   PROTECTED_SUB_DELIVERY_MODE,
+  PROTECTED_WATCH_WINDOW_MS,
   protectedSubsEnabled,
   scanProtectedNotes,
   watchUnsentProtectedSubs,
@@ -137,6 +138,7 @@ import {
   getContactCapability,
   getMailroomScopeRefusal,
   getOutreachState,
+  getOutreachStatesByIds,
   getProtectedPick,
   getProtectedPicks,
   listOutreachExceptions,
@@ -161,6 +163,29 @@ const { trpcGet, trpcPost } = boundRequestLaneTrpc("outreach");
 
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 const EXCEPTION_RETRY_MS = 5 * 60 * 1000;
+const EXCEPTION_RETRY_MEDIUM_MS = 15 * 60 * 1000;
+const EXCEPTION_RETRY_LONG_MS = 60 * 60 * 1000;
+const CONTACT_EXCEPTION_CODES = new Set([
+  "OUTREACH_EMAIL_BOUNCED",
+  "OUTREACH_NO_EMAIL",
+]);
+
+// Stepped backoff for persistent contact exceptions (2026-12-17 starvation
+// incident). Fresh failures retry at 5 minutes so immediate fixes heal quickly;
+// persistent bounced or missing addresses step back to 15 minutes and then
+// hourly instead of burning thousands of attempts, Paraform quota, and
+// candidate journal entries every 5 minutes for a week. Transient / lane-fault
+// codes stay on the 5-minute interval so outages recover promptly and stall
+// alerts see fresh error codes.
+export function exceptionRetryDelayMs(row) {
+  const attempts = Math.max(0, Number(row?.attempts) || 0);
+  const code = clean(row?.code);
+  if (CONTACT_EXCEPTION_CODES.has(code)) {
+    if (attempts > 12) return EXCEPTION_RETRY_LONG_MS;
+    if (attempts > 3) return EXCEPTION_RETRY_MEDIUM_MS;
+  }
+  return EXCEPTION_RETRY_MS;
+}
 // Paraform expires a submission request seven days after `created_at`
 // (SUBMISSION_REQUEST_CONFIG, captured 2026-07-28). A blocked request is racing
 // this clock, so the deadline has to be a first-class number here rather than
@@ -813,6 +838,58 @@ export function outreachBatch(eligible, { teammatesPaused = false, batchSize = 3
   return fairBatch([...own, ...teammates], { tried, settled, batchSize });
 }
 
+// Candidate IDs referenced by open pending requests or active protected-sub
+// notes whose states were not included in the top-500 listOutreachStates read.
+// Hydrating these prevents an already-delivered request whose candidate fell
+// past the recency cap from re-entering syntheticProtectedRequests, stealing a
+// batch slot, counting as waiting, or firing a false unsent alert (2026-12-17).
+export function missingStateCandidateIds({
+  readHistory = [],
+  subs = null,
+  lookups = {},
+  picks = {},
+  states = [],
+  now = Date.now(),
+  windowMs = PROTECTED_WATCH_WINDOW_MS,
+} = {}) {
+  const have = new Set(
+    (states || []).map((state) => clean(state?.candidateUserId)).filter(Boolean),
+  );
+  const missing = new Set();
+  const add = (id) => {
+    const cleaned = clean(id);
+    if (cleaned && !have.has(cleaned)) missing.add(cleaned);
+  };
+  for (const row of readHistory || []) {
+    if (REQUEST_STATUSES.has(row?.status)) add(row?.candidateUserId);
+  }
+  const activeWindowMs = Math.max(Number(windowMs) || 0, PROTECTED_WATCH_WINDOW_MS);
+  for (const sub of subs?.values?.() || []) {
+    const receivedMs = Date.parse(sub?.receivedAt || "");
+    if (!Number.isFinite(receivedMs) || receivedMs < now - activeWindowMs) continue;
+    const pick = picks?.[sub.requestId];
+    if (pick?.action === "send") add(pick.candidateUserId);
+    const lookup = lookups?.[sub.requestId];
+    if (lookup?.status === "resolved") add(lookup.candidateUserId);
+  }
+  return [...missing];
+}
+
+function mergeStatesByCandidate(primary = [], extra = []) {
+  if (!extra?.length) return primary || [];
+  const seen = new Set(
+    (primary || []).map((state) => clean(state?.candidateUserId)).filter(Boolean),
+  );
+  const merged = [...(primary || [])];
+  for (const state of extra) {
+    const id = clean(state?.candidateUserId);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    merged.push(state);
+  }
+  return merged;
+}
+
 export function teammateNudgeUnseen(state, visibleRequestIds) {
   const ownerMatchId = clean(state?.followup?.ownerMatchId);
   return Boolean(
@@ -907,7 +984,7 @@ export function eligibleNewRequests(
   ));
   const retryDue = (row) => (
     finiteDate(row?.lastSeenAt) == null ||
-    finiteDate(row?.lastSeenAt) <= now - EXCEPTION_RETRY_MS
+    finiteDate(row?.lastSeenAt) <= now - exceptionRetryDelayMs(row)
   );
   const retryAuthorized = new Set(
     recoverable
@@ -4581,6 +4658,8 @@ async function runOutreachTickOnce({
   ownMarksImpl = retryOwnReachedOutMarks,
   processImpl = processMatchRequest,
   stallNotifyImpl = notifySlack,
+  listStatesImpl = listOutreachStates,
+  getStatesByIdsImpl = getOutreachStatesByIds,
 } = {}) {
   const tickStartedAt = Date.now();
   if (!outreachExecutionEnabled(config)) {
@@ -4627,9 +4706,9 @@ async function runOutreachTickOnce({
     return { enabled: true, processed: 0, reason: "gmail_rate_limited", until: gmailBackoffUntil };
   }
   try {
-    const [historyRead, states, exceptions] = await Promise.all([
+    const [historyRead, listedStates, exceptions] = await Promise.all([
       historyImpl(),
-      listOutreachStates(),
+      listStatesImpl(),
       listOutreachExceptions(),
     ]);
     // Rating-protected sub notes (2026-11-04): read new ones from Gmail at
@@ -4676,6 +4755,21 @@ async function runOutreachTickOnce({
       : {};
     const picksUnreadable = protectedPicks == null;
     const picks = protectedPicks || {};
+    // Hydrate states for any pending candidate or active protected-sub candidate
+    // that fell past the top-500 recency cap in listOutreachStates() (2026-12-17).
+    const missingIds = missingStateCandidateIds({
+      readHistory,
+      subs: protectedScan?.subs,
+      lookups: storedLookups,
+      picks,
+      states: listedStates,
+      now,
+      windowMs: config.protectedWindowMs,
+    });
+    const extraStates = missingIds.length
+      ? await getStatesByIdsImpl(missingIds)
+      : [];
+    const states = mergeStatesByCandidate(listedStates, extraStates);
     const protectedRows = protectedScan?.subs?.size && !picksUnreadable
       ? syntheticProtectedRequests({
         subs: protectedScan.subs,
@@ -4705,7 +4799,10 @@ async function runOutreachTickOnce({
     const results = await reconcileQueuedMailroomMatches({ history, states, config, now })
       .catch(() => []);
     const teammateMarks = scope?.teammatesRead
-      ? await retryTeammateReachedOutMarks({ history, states: await listOutreachStates().catch(() => states) })
+      ? await retryTeammateReachedOutMarks({
+        history,
+        states: mergeStatesByCandidate(await listStatesImpl().catch(() => listedStates), extraStates),
+      })
         .catch(() => [])
       : [];
     // A row of Paraform's own read that a note names, whose note staff
@@ -4783,12 +4880,18 @@ async function runOutreachTickOnce({
     } catch { /* the next tick looks again */ }
 
     // A teammate's new send never takes a slot David's due nudges need.
+    // Settled no-ops (already emailed or re-picked) never take a follow-up slot either.
     const remaining = Math.max(
       0,
-      config.batchSize - results.filter((result) => !result.reconciled && !result.teammate).length,
+      config.batchSize - results.filter((result) => (
+        !result.reconciled &&
+        !result.teammate &&
+        result.action !== "existing" &&
+        result.action !== "protected_pick_changed"
+      )).length,
     );
     if (remaining > 0) {
-      const refreshedStates = await listOutreachStates();
+      const refreshedStates = mergeStatesByCandidate(await listStatesImpl(), extraStates);
       const closedRequests = closedRequestStatuses(history);
       const isClosed = (state) => closedRequests.has(clean(state.followup.ownerMatchId));
       // A Mailroom nudge only goes out inside the Mailroom's send window; while
@@ -4871,16 +4974,30 @@ async function runOutreachTickOnce({
     // the reason this read shows (2026-11-04).
     // It runs with the scan, every five minutes, on the states read at the
     // top of this tick plus what this tick just sent.
+    const watchLookups = protectedLookup?.lookups || storedLookups;
+    const watchMissingIds = protectedScan?.scanned && protectedScan.subs && !picksUnreadable
+      ? missingStateCandidateIds({
+        subs: protectedScan.subs,
+        lookups: watchLookups,
+        picks,
+        states,
+        now,
+        windowMs: config.protectedWindowMs,
+      })
+      : [];
+    const watchStates = watchMissingIds.length
+      ? mergeStatesByCandidate(states, await getStatesByIdsImpl(watchMissingIds))
+      : states;
     const protectedUnsent = protectedScan?.scanned && protectedScan.subs && !picksUnreadable
       ? await protectedWatchImpl({
         subs: protectedScan.subs,
         history,
-        states,
+        states: watchStates,
         sentThisTick: results
           .filter((result) => result.action === "sent" && result.requestId)
           .map((result) => result.requestId),
         exceptions,
-        lookups: protectedLookup?.lookups || storedLookups,
+        lookups: watchLookups,
         picks,
         notBeforeMs: config.protectedNotBeforeMs,
         skip: config.protectedSkip,
@@ -4896,7 +5013,7 @@ async function runOutreachTickOnce({
     // Never a protected-sub row: a pass would dismiss Paraform staff's request.
     const replyPass = await replyPassImpl({
       history: readHistory,
-      states: await listOutreachStates().catch(() => states),
+      states: mergeStatesByCandidate(await listStatesImpl().catch(() => listedStates), extraStates),
       config,
       now,
       assessImpl: assessOutreachThread,
@@ -4909,7 +5026,9 @@ async function runOutreachTickOnce({
     // Last, so a missed tick-box never takes pace from a send or a pass.
     const ownMarks = await ownMarksImpl({
       history: readHistory,
-      states: await listOutreachStates().catch(() => []),
+      states: await listStatesImpl()
+        .then((rows) => mergeStatesByCandidate(rows, extraStates))
+        .catch(() => []),
       sentThisTick: results.map((result) => result.requestId).filter(Boolean),
       startedAt: tickStartedAt,
     }).catch(() => []);

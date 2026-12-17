@@ -226,6 +226,19 @@ export async function listOutreachStates(limit = 500, {
   return rows.map((row) => parse(row, null)).filter(Boolean);
 }
 
+export async function getOutreachStatesByIds(candidateUserIds = [], {
+  pipelineImpl = pipeline,
+} = {}) {
+  const unique = [...new Set(
+    (candidateUserIds || [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean),
+  )];
+  if (!unique.length) return [];
+  const rows = await getMany(unique.map((id) => stateKey(id)), pipelineImpl);
+  return rows.map((row) => parse(row, null)).filter(Boolean);
+}
+
 export async function recordOutreachException(
   {
     request,
