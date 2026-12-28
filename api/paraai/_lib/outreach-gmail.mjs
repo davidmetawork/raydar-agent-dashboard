@@ -1,5 +1,6 @@
 import { createHash, createSign } from "node:crypto";
 import fs from "node:fs";
+import { withHolidayLine } from "./holiday-line.mjs";
 
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -685,9 +686,14 @@ export async function deliverMessage(
     throw unknown;
   }
   try {
+    // New Year line, by the day it is sent (holiday-line.mjs). A saved Gmail
+    // draft goes out as it was saved.
+    const holiday = withHolidayLine({ text: message.bodyText, html: message.bodyHtml });
     const sent = draftId
       ? await sendDraftImpl(mailbox, draftId)
-      : await sendMessageImpl(mailbox, message);
+      : await sendMessageImpl(mailbox, holiday.placed
+        ? { ...message, bodyText: holiday.text, bodyHtml: holiday.html }
+        : message);
     return { ...sent, delivery: draftId ? "draft_sent" : "sent" };
   } catch (error) {
     const recovered = await findDelivered().catch(() => null);
