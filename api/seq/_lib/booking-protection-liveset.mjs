@@ -54,6 +54,7 @@ import {
   kvGet as legacyKvGet,
 } from "./booking-stop.mjs";
 import {
+  bookingStopPolicyHealth,
   coldExclusionDisposition,
   parseBookingStopColdExclusions,
 } from "./booking-stop-policy.mjs";
@@ -124,6 +125,34 @@ export async function buildLiveSet({
   }
 
   const exclusionKeys = bookingStopColdExclusionProtectionKeys(keys);
+  // Bind the health counts to the same catalog as this index. Missing or
+  // duplicated campaign IDs cannot supply evidence for an exclusion.
+  const byId = new Map();
+  if (coldExclusionPolicy.active) {
+    for (const seq of catalog) {
+      if (typeof seq?.id !== "string") continue;
+      byId.set(seq.id, byId.has(seq.id) ? null : seq);
+    }
+  }
+  const counts = {
+    excludedSequences: 0, excludedEnabledLinkSequences: 0,
+    nameDriftProtectedSequences: 0, missingCatalogEntries: 0,
+  };
+  if (coldExclusionPolicy.active) {
+    for (const { id } of coldExclusionPolicy.campaigns) {
+      const seq = byId.get(id);
+      if (!seq) {
+        counts.missingCatalogEntries++;
+        continue;
+      }
+      const disposition = coldExclusionDisposition(seq, coldExclusionPolicy, exclusionKeys);
+      if (disposition === "name_drift_protected") counts.nameDriftProtectedSequences++;
+      if (disposition === "excluded_cold") {
+        counts.excludedSequences++;
+        if (seq.enabled) counts.excludedEnabledLinkSequences++;
+      }
+    }
+  }
   const candidates = catalog.filter((seq) =>
     seq
     && typeof seq === "object"
@@ -205,6 +234,7 @@ export async function buildLiveSet({
   return {
     schema: LIVESET_SCHEMA,
     builtAt: new Date(now).toISOString(),
+    bookingStopPolicy: bookingStopPolicyHealth(coldExclusionPolicy, counts),
     catalogSequences: catalog.length,
     candidateSequences: candidates.length,
     sequencesWithActiveLeads: sequencesWithActiveLeads.length,

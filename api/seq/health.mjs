@@ -12,7 +12,7 @@ import {
   raydarWebhookProofStatus,
   sweepStaleness,
 } from "./_lib/booking-stop.mjs";
-import { parseBookingStopColdExclusions } from "./_lib/booking-stop-policy.mjs";
+import { bookingStopPolicyHealthValid, parseBookingStopColdExclusions } from "./_lib/booking-stop-policy.mjs";
 import {
   raydarSchedulerBookingStopEnabled,
   raydarSchedulerIndexConfigured,
@@ -39,7 +39,7 @@ import { alsoPauseIfBookedBeforeJoining } from "./_lib/booking-protection-policy
  * expected, not a fault, until it is removed entirely. See "supersedes PR
  * 231" in the PR description for what replaced it.
  */
-async function bookingProtectionLiteHealth(now = Date.now()) {
+async function bookingProtectionLiteHealth(authenticated, now = Date.now()) {
   if (!liteKvConfigured()) return { configured: false };
   const [liveSet, liveSetAttempt, catchupAttempt, queue] =
     await Promise.all([
@@ -53,6 +53,7 @@ async function bookingProtectionLiteHealth(now = Date.now()) {
   return {
     configured: true,
     liveSet: {
+      ...(authenticated ? { bookingStopPolicy: verifiedIndexPolicy(liveSet) } : {}),
       usable: liveSetUsable(liveSet, now),
       ageMinutes: liveSetAgeMs == null ? null : Math.round(liveSetAgeMs / 60000),
       maxAgeMinutes: Math.round(LIVESET_MAX_AGE_MS / 60000),
@@ -83,6 +84,14 @@ async function bookingProtectionLiteHealth(now = Date.now()) {
 
 const HEALTH_READ_KEY_PATTERN = /^\S{32,}$/u;
 const CONTRACT_REVISION_PATTERN = /^[a-f0-9]{40}$/iu;
+
+// Return only the bounded policy summary from the published index. Never
+// expose the catalog, memberships, or any other fields in stored data.
+export function verifiedIndexPolicy(liveSet) {
+  const value = liveSet?.bookingStopPolicy;
+  return bookingStopPolicyHealthValid(value)
+    && typeof value.policyDigest === "string" ? value : null;
+}
 
 export function bookingStopPolicyConfigStatus(env = process.env) {
   try {
@@ -289,7 +298,9 @@ async function handleSequenceHealth(req, res) {
 
   let bookingProtectionLite = null;
   try {
-    bookingProtectionLite = await bookingProtectionLiteHealth();
+    bookingProtectionLite = await bookingProtectionLiteHealth(
+      bookingStop?.raydarScheduler?.authenticated === true,
+    );
   } catch {
     bookingProtectionLite = { error: "unavailable" };
   }

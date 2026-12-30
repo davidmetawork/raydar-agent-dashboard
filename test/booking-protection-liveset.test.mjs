@@ -276,3 +276,35 @@ test("dropAlreadyPaused skips a lead verified-paused after both the index build 
   });
   assert.equal(failedRead.length, 1, "a failed read keeps the decision");
 });
+
+test("health counts reflect actual index exclusions, drift, missing and ambiguous catalog entries", async () => {
+  const { parseBookingStopColdExclusions, bookingStopCatalogNameSha256 } =
+    await import("../api/seq/_lib/booking-stop-policy.mjs");
+  const { verifiedIndexPolicy } = await import("../api/seq/health.mjs");
+  const campaign = CATALOG.find(x => x.id === "seq_unrelated");
+  const policy = parseBookingStopColdExclusions(JSON.stringify({
+    schema: "raydar-booking-stop-cold-exclusions-v1",
+    campaigns: [{
+      id: campaign.id, catalogNameSha256: bookingStopCatalogNameSha256(campaign.name),
+      definitionSha256: "a".repeat(64),
+    }],
+  }));
+  for (const [catalog, expected] of [
+    [[campaign], [1, 1, 0, 0]],
+    [[{ ...campaign, enabled: false }], [1, 0, 0, 0]],
+    [[{ ...campaign, name: "changed" }], [0, 0, 1, 0]],
+    [[], [0, 0, 0, 1]],
+    [[campaign, campaign], [0, 0, 0, 1]],
+  ]) {
+    const result = await buildLiveSet({
+      listSequences: async () => catalog, coldExclusionPolicy: policy,
+      membershipLoader: async () => assert.fail("unexpected membership read"),
+    });
+    const summary = verifiedIndexPolicy(result);
+    assert.equal(summary.policyDigest, policy.policyDigest);
+    assert.deepEqual([summary.excludedSequences, summary.excludedEnabledLinkSequences,
+      summary.nameDriftProtectedSequences, summary.missingCatalogEntries], expected);
+    assert.equal(verifiedIndexPolicy({ bookingStopPolicy: { ...summary, extra: "private" } }), null);
+  }
+  assert.equal(verifiedIndexPolicy({}), null);
+});
